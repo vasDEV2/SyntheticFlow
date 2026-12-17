@@ -42,7 +42,7 @@ for R in "${RUNS[@]}"; do
         done
     fi
     # GroundingDINO reliability across the views of this run
-    python "$(dirname "$0")/dino_report.py" "$SRC" > /dev/null 2>&1 && cp "$SRC"/dino_report.* "$DST/$NAME/" && sed -n 2p "$SRC/dino_report.txt"
+    python "$(dirname "$0")/../detection/dino_report.py" "$SRC" > /dev/null 2>&1 && cp "$SRC"/dino_report.* "$DST/$NAME/" && sed -n 2p "$SRC/dino_report.txt"
 done
 
 # environment facts the report needs

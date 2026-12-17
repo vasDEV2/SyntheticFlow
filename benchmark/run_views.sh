@@ -114,21 +114,21 @@ OBJFLAG=""; [ -n "$OBJECT" ] && [ "$OBJECT" != auto ] && OBJFLAG="--object $OBJE
 if [ ! -f "$OUT/views.json" ]; then
     rm -rf "$PROBE"
     use_libero
-    step "probe export" "$OUT/probe_export.log" 900 python "$BRIDGE/export_scene.py" --suite "$SUITE" --task-id "$TASK" \
+    step "probe export" "$OUT/probe_export.log" 900 python "$BRIDGE/core/export_scene.py" --suite "$SUITE" --task-id "$TASK" \
         --init-idx "$INIT" --out "$PROBE" $OBJFLAG \
         || { say "probe export failed; stopping"; exit 1; }
     # the probe uses the suite's own agentview camera; the object must be visible in it
     grep -q " 0 mask px" "$OUT/probe_export.log" && { say "probe: object not visible in the probe camera; stopping"; exit 1; }
     use_d2f
-    step "probe synthetic flow" "$OUT/probe_flow.log" 600 python "$BRIDGE/make_test_flow.py" --scene-dir "$PROBE" \
+    step "probe synthetic flow" "$OUT/probe_flow.log" 600 python "$BRIDGE/flow/make_test_flow.py" --scene-dir "$PROBE" \
         --target "$TARGET" --above-target 0.08 --lift 0.15 --frames 120 || { say "probe flow failed; stopping"; exit 1; }
     ( cd "$D2F" && step "probe plan" "$OUT/probe_plan.log" 1800 python -m dream2flow.scripts.plan_and_visualize_flow \
         --scene-dir "$PROBE" --camera-name agentview < /dev/null ) || { say "probe plan failed; stopping"; exit 1; }
     use_libero
-    step "probe rollout (sim states)" "$OUT/probe_record.log" 1800 python -u "$BRIDGE/execute_plan.py" --scene-dir "$PROBE" \
+    step "probe rollout (sim states)" "$OUT/probe_record.log" 1800 python -u "$BRIDGE/core/execute_plan.py" --scene-dir "$PROBE" \
         --record-approach --video probe.mp4 --video-size 320x180 --save-states states.npy --lower-before-release 0.25 \
         || { say "probe rollout failed; stopping"; exit 1; }
-    step "screen camera views" "$OUT/screen_views.log" 3600 python "$BRIDGE/screen_views.py" --scene-dir "$PROBE" \
+    step "screen camera views" "$OUT/screen_views.log" 3600 python "$BRIDGE/benchmark/screen_views.py" --scene-dir "$PROBE" \
         --states states.npy --target "$TARGET" --out "$OUT/views.json" --keep "$NVIEWS" --dist "$DIST" \
         --min-visible "$MIN_VISIBLE" --azimuths="$AZIMUTHS" --elevations="$ELEVATIONS" \
         --max-los "$MAX_LOS" --los-extra "$LOS_EXTRA" \
@@ -152,7 +152,7 @@ for V in $ALL; do
 
     # 1. export from this camera
     use_libero
-    step "1 export" "$L/1_export.log" 900 python "$BRIDGE/export_scene.py" --suite "$SUITE" --task-id "$TASK" \
+    step "1 export" "$L/1_export.log" 900 python "$BRIDGE/core/export_scene.py" --suite "$SUITE" --task-id "$TASK" \
         --init-idx "$INIT" --out "$S" --camera-pos=$POS --camera-lookat=$LOOK $OBJFLAG || continue
     if [ "$OBJECT" = auto ]; then
         # which object does GroundingDINO pick in this view? move that one
@@ -165,15 +165,15 @@ if a != b:
 open(p, "w").write(s)
 PYEOF
         use_d2f
-        step "1b detect (GroundingDINO)" "$L/1b_detect.log" 900 python "$BRIDGE/detect_region.py" --scene-dir "$S" || continue
+        step "1b detect (GroundingDINO)" "$L/1b_detect.log" 900 python "$BRIDGE/detection/detect_region.py" --scene-dir "$S" || continue
         use_libero
-        step "1c which object" "$L/1c_identify.log" 600 python "$BRIDGE/identify_object.py" --scene-dir "$S" \
+        step "1c which object" "$L/1c_identify.log" 600 python "$BRIDGE/detection/identify_object.py" --scene-dir "$S" \
             --mask region_mask_check.png --json detected_object.json || continue
         PICK=$(python -c "import json;d=json.load(open('$S/detected_object.json'));print(d['best'] if d['best_iou']>=0.3 else '')")
         TOBJ=$(python -c "import json;print(json.load(open('$S/libero_meta.json'))['object'])")
         say "  GroundingDINO picked: ${PICK:-nothing clear} (task object $TOBJ)"
         if [ -n "$PICK" ] && [ "$PICK" != "$TOBJ" ]; then
-            mv "$S" "$S.first" && step "1d re-export for $PICK" "$L/1d_export.log" 900 python "$BRIDGE/export_scene.py" \
+            mv "$S" "$S.first" && step "1d re-export for $PICK" "$L/1d_export.log" 900 python "$BRIDGE/core/export_scene.py" \
                 --suite "$SUITE" --task-id "$TASK" --init-idx "$INIT" --out "$S" --camera-pos=$POS --camera-lookat=$LOOK \
                 --object "$PICK" || continue
             cp "$S.first"/{region_mask_check.png,region_bbox_check.png,detected_object.json} "$S/" 2>/dev/null; rm -rf "$S.first"
@@ -196,14 +196,14 @@ EOF
 
     # 3. synthetic motion into the target + its plan
     use_d2f
-    step "3a synthetic flow" "$L/3a_test_flow.log" 600 python "$BRIDGE/make_test_flow.py" --scene-dir "$S" \
+    step "3a synthetic flow" "$L/3a_test_flow.log" 600 python "$BRIDGE/flow/make_test_flow.py" --scene-dir "$S" \
         --target "$TARGET" --above-target 0.08 --lift 0.15 --frames 120 || continue
     ( cd "$D2F" && step "3b plan synthetic" "$L/3b_plan_src.log" 1800 python -m dream2flow.scripts.plan_and_visualize_flow \
         --scene-dir "$S" --camera-name agentview < /dev/null ) || continue
 
     # 4. record the ground-truth video
     use_libero
-    step "4 record GT video" "$L/4_record.log" 1800 python -u "$BRIDGE/execute_plan.py" --scene-dir "$S" --record-approach \
+    step "4 record GT video" "$L/4_record.log" 1800 python -u "$BRIDGE/core/execute_plan.py" --scene-dir "$S" --record-approach \
         --video rgb.mp4 --video-size 1280x720 --save-gt --lower-before-release 0.25 --target-object "$TARGET" || continue
     GTOK=$(python -c "import json;d=json.load(open('$S/libero_rollout.json'));t=d.get('target_check') or {};print(d['success'], '| on target:', t.get('on_target'))")
     say "  GT video: LIBERO success $GTOK"
@@ -241,7 +241,7 @@ EOF
              --output-path '$T/object_flow_result_depth.pt' < /dev/null; test -f '$T/object_flow_result_depth.pt'" ) || continue
         ( cd "$D2F" && step "6a PnP flow (for height)" "$L/6a_flow.log" 2400 python -m dream2flow.scripts.create_3d_flow_pnp \
             --scene-dir "$T" --camera-name agentview --output-path object_flow_result_pnp.pt $FLOW_ARGS ) || continue
-        step "6a combine flows" "$L/6a_combine.log" 300 python "$BRIDGE/combine_flows.py" --scene-dir "$T" || continue
+        step "6a combine flows" "$L/6a_combine.log" 300 python "$BRIDGE/flow/combine_flows.py" --scene-dir "$T" || continue
         grep -E "flow ENDED|\[spatracker\]" "$L/6a_flow_depth.log" "$L/6a_flow.log" | sed 's/^.*log://; s/^/    /' | tee -a "$LOG"
         sed -n '1,8p' "$L/6a_combine.log" | sed 's/^/    /' | tee -a "$LOG"
         CHECKS="python view_flow.py --scene-dir '$T'"
@@ -256,23 +256,23 @@ EOF
     fi
     cp "$L/6a_flow.log" "$T/flow_log.txt"
     step "6b check videos" "$L/6b_views.log" 900 bash -c "cd '$BRIDGE' && $CHECKS"
-    step "6c depth/track report" "$L/6c_debug.log" 900 python "$BRIDGE/debug_depth.py" --scene-dir "$T"
+    step "6c depth/track report" "$L/6c_debug.log" 900 python "$BRIDGE/analysis/debug_depth.py" --scene-dir "$T"
     python -c "import json;s=json.load(open('$T/depth_report.json'))['summary'];print('    3D point err median %s cm, object depth err median %s cm, track err median %s px' % tuple(None if s.get(k) is None else round(s[k],1) for k in ('point_err_3d_cm_median','object_depth_err_cm_median','track_err_px_median')))" 2>/dev/null | tee -a "$LOG"
 
     # 7. plan on the flow
     ( cd "$D2F" && step "7 plan" "$L/7_plan.log" 1800 python -m dream2flow.scripts.plan_and_visualize_flow \
         --scene-dir "$T" --camera-name agentview < /dev/null ) || continue
-    step "7b diagnose plan" "$L/7b_diag.log" 600 python "$BRIDGE/diagnose_plan.py" --scene-dir "$T"
+    step "7b diagnose plan" "$L/7b_diag.log" 600 python "$BRIDGE/analysis/diagnose_plan.py" --scene-dir "$T"
 
     # 8. execute
     use_libero
-    step "8 execute" "$L/8_execute.log" 1800 python -u "$BRIDGE/execute_plan.py" --scene-dir "$T" --video rollout_rt.mp4 \
+    step "8 execute" "$L/8_execute.log" 1800 python -u "$BRIDGE/core/execute_plan.py" --scene-dir "$T" --video rollout_rt.mp4 \
         --lower-before-release "$LOWER" --target-object "$TARGET" || continue
     tail -4 "$L/8_execute.log" | sed 's/^/    /' | tee -a "$LOG"
 
     # 9. compare with the truth
     use_d2f
-    step "9 compare" "$L/9_compare.log" 600 python "$BRIDGE/compare_trajectories.py" --scene-dir "$T"
+    step "9 compare" "$L/9_compare.log" 600 python "$BRIDGE/analysis/compare_trajectories.py" --scene-dir "$T"
 done
 
 # ---------------------------------------------------------------- summary

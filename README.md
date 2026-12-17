@@ -14,6 +14,25 @@ LIBERO task ──export_scene.py──▶ scene dir ──create_3d_flow──�
 
 Tested on LIBERO-Object task 0 (soup → basket) and LIBERO-Spatial task 0 (bowl → plate). Both use a synthetic flow (see step 6), and LIBERO reports success on both.
 
+## Repository layout
+
+```
+core/        LIBERO <-> Dream2Flow bridge: scene export, plan execution, shared utilities
+  libero_utils.py  export_scene.py  execute_plan.py  make_robot_mask.py
+flow/        synthetic / edited object flows
+  make_test_flow.py  truncate_flow.py  combine_flows.py  make_oracle_video.py
+benchmark/   multi-view experiment runner and helpers
+  run_views.sh  screen_views.py  wan_batch.sh  collect_results.sh
+detection/   GroundingDINO + SAM2 checks
+  detect_region.py  identify_object.py  test_prompts.py  dino_report.py  dino_scan.sh
+analysis/    plots and diagnostics
+  compare_trajectories.py  compare_flow.py  diagnose_plan.py  debug_depth.py  view_flow.py  view_masks.py
+patches/     changes to Dream2Flow (apply with apply_patches.sh)
+```
+
+Set `BRIDGE` to this repository's root; scripts call each other as `$BRIDGE/<folder>/<script>`.
+Run commands from the repository root, e.g. `python core/export_scene.py ...`.
+
 ## 1. Two environments
 
 The two projects need conflicting dependency versions: LIBERO pins robosuite 1.4 and numpy<2, while Dream2Flow needs current torch, jax and sam2. Keep them in separate envs. They only exchange files.
@@ -40,7 +59,7 @@ For video generation, put `GEMINI_API_KEY=...` in `Dream2Flow/.env` (Veo 3.1). G
 
 ## 2. Export a LIBERO scene (LIBERO env)
 ```bash
-python export_scene.py --suite libero_object --task-id 0 --init-idx 0 \
+python core/export_scene.py --suite libero_object --task-id 0 --init-idx 0 \
     --out /path/to/Dream2Flow/data/libero_object_t0
 ```
 What it does:
@@ -67,20 +86,20 @@ Without a `trajectory_optimization_config.yaml` in the scene dir, the planner fa
 
 ## 5. Execute in LIBERO (LIBERO env)
 ```bash
-python execute_plan.py --scene-dir /path/to/Dream2Flow/data/libero_object_t0 --video rollout.mp4
+python core/execute_plan.py --scene-dir /path/to/Dream2Flow/data/libero_object_t0 --video rollout.mp4
 ```
 This restores the grasp state and has the grip site follow the plan **relative to its first waypoint**, using LIBERO's default OSC_POSE controller. The URDF TCP sits 7 mm and 90° of yaw away from robosuite's grip site, and that offset cancels out under relative motion. At the end the gripper opens and backs off (`--no-release` to skip). The script prints LIBERO's `check_success()` and writes `libero_rollout.json`.
 
 ## 6. Sanity checks without a GPU or video model
 **Synthetic flow** (Dream2Flow env). This tests frames, planner and executor:
 ```bash
-python make_test_flow.py --scene-dir data/libero_object_t0 --target basket_1
-python make_test_flow.py --scene-dir data/libero_spatial_t0 --target plate_1 --above-target 0.06
+python flow/make_test_flow.py --scene-dir data/libero_object_t0 --target basket_1
+python flow/make_test_flow.py --scene-dir data/libero_spatial_t0 --target plate_1 --above-target 0.06
 ```
 **Oracle video from a LIBERO demo.** This tests the perception stack in `local file` + `playback` mode with real depth:
 ```bash
 python LIBERO/benchmark_scripts/download_libero_datasets.py --datasets libero_object --use-huggingface
-python export_scene.py --suite libero_object --task-id 0 --out .../libero_object_t0_demo \
+python core/export_scene.py --suite libero_object --task-id 0 --out .../libero_object_t0_demo \
     --demo-hdf5 LIBERO/libero/datasets/libero_object/<task>_demo.hdf5 --demo-idx 0
 python -m dream2flow.scripts.create_3d_flow --scene-dir data/libero_object_t0_demo \
     --camera-name agentview --video-generation-method "local file" --depth-mode playback
@@ -97,8 +116,8 @@ python -m dream2flow.scripts.create_3d_flow --scene-dir data/libero_object_t0_de
 Apply `patches/0003-save-depth-and-tracking-debug-outputs.patch` to Dream2Flow (always-fresh
 `depth_frames.pt` / `tracks_2d.pt`, plus `tracks_visibility.pt` and `depth_calibration.json`).
 For a LIBERO test video, record ground truth alongside it:
-`python execute_plan.py --scene-dir $S --record-approach --video rgb.mp4 --video-size 1280x720 --save-gt`.
-After `create_3d_flow`, run `python debug_depth.py --scene-dir $S` (Dream2Flow env) for
+`python core/execute_plan.py --scene-dir $S --record-approach --video rgb.mp4 --video-size 1280x720 --save-gt`.
+After `create_3d_flow`, run `python analysis/debug_depth.py --scene-dir $S` (Dream2Flow env) for
 `depth_debug.mp4`, `depth_report.png` and `depth_report.json`. Works without ground truth too
 (Wan videos): then it reports frame-0 depth error, background drift and rigidity residual.
 
@@ -116,9 +135,9 @@ When the object goes into a container its lower part is hidden by the walls and 
 3D lift (PnP or depth) can drift at the end while the 2D tracks look fine. Cut the flow
 where the object is above the target, re-plan, and let execute_plan lower it:
 ```bash
-python truncate_flow.py --scene-dir $G --target basket_1          # table only
-python truncate_flow.py --scene-dir $G --target basket_1 --auto   # cut (full flow kept as *_full.pt)
-python truncate_flow.py --scene-dir $G --restore                  # undo
+python flow/truncate_flow.py --scene-dir $G --target basket_1          # table only
+python flow/truncate_flow.py --scene-dir $G --target basket_1 --auto   # cut (full flow kept as *_full.pt)
+python flow/truncate_flow.py --scene-dir $G --restore                  # undo
 ```
 
 ### PnP flow: ends automatically when the object gets occluded
@@ -154,7 +173,7 @@ right after the lift for 3 frames, the flow ends. Masks: `object_masks_video.npz
 `on_mask_pct` in pnp_report.json. `--no-video-mask`, `--mask-drop-ratio`.
 
 ### view_masks.py — what the PnP flow trusted, frame by frame
-`python view_masks.py --scene-dir $G` -> `mask_check.mp4`: SAM2 object mask (green tint), used tracks
+`python analysis/view_masks.py --scene-dir $G` -> `mask_check.mp4`: SAM2 object mask (green tint), used tracks
 (green), dropped tracks (red), and per frame: % used, mask area, height, depth held, where the flow ended.
 
 ### PnP flow: cut where the occlusion starts
@@ -174,7 +193,7 @@ detection) where the visible size is below 95% of its peak; the flow keeps frame
 that (`--occlusion-margin`).
 
 ### run_views.sh — the LIBERO ground-truth-video experiment over many camera views
-`bash run_views.sh` (in a GPU job) runs, per view: export -> rename in scene_data.yaml ("salad dressing"
+`bash benchmark/run_views.sh` (in a GPU job) runs, per view: export -> rename in scene_data.yaml ("salad dressing"
 -> "salad dressing bottle") -> synthetic lift/carry/lower + plan -> record rgb.mp4 + truth in LIBERO ->
 PnP flow on that video -> check videos -> plan -> execute (--lower-before-release) -> compare.
 Views are placed automatically on a half-sphere in front of the robot, looking at the object/basket.
@@ -220,7 +239,7 @@ Separate script: reads `object_flow_result_depth.pt` (create_3d_flow) and `objec
 points and stop frame, shifted per frame so the centroid's x, y motion follows the depth flow (median of
 valid points, 5-frame median filter); z stays PnP's. `--mode xy_pnp_z_depth` swaps. With LIBERO truth it
 prints/writes (combine_report.json) the centroid error of depth, PnP and hybrid, split into xy and z.
-`METHOD=hybrid bash run_views.sh` runs both flows + the combination per view.
+`METHOD=hybrid bash benchmark/run_views.sh` runs both flows + the combination per view.
 
 ### patches/0006 — depth calibration over the whole first frame
 `VideoFlowGenerator` now calibrates SpaTrackerV2 depth with scale + shift fitted on every frame-0 pixel

@@ -23,12 +23,12 @@ for SU in $SUITES; do for TK in $TASKS; do for IN in $INITS; do
     rm -rf "$S"
     echo "[$(date +%H:%M:%S)] $SU task $TK init $IN"
     conda activate "$ENV_LIBERO"
-    python "$BRIDGE/export_scene.py" --suite "$SU" --task-id "$TK" --init-idx "$IN" --out "$S" --no-grasp \
+    python "$BRIDGE/core/export_scene.py" --suite "$SU" --task-id "$TK" --init-idx "$IN" --out "$S" --no-grasp \
         > "$OUT/${SU}_t${TK}_i${IN}.export.log" 2>&1 || { echo "  export failed"; continue; }
     conda activate "$ENV_D2F"
-    python "$BRIDGE/detect_region.py" --scene-dir "$S" > "$S/detect.log" 2>&1 || { echo "  detect failed"; continue; }
+    python "$BRIDGE/detection/detect_region.py" --scene-dir "$S" > "$S/detect.log" 2>&1 || { echo "  detect failed"; continue; }
     conda activate "$ENV_LIBERO"
-    python "$BRIDGE/identify_object.py" --scene-dir "$S" --mask region_mask_check.png --json detected_object.json \
+    python "$BRIDGE/detection/identify_object.py" --scene-dir "$S" --mask region_mask_check.png --json detected_object.json \
         > "$S/identify.log" 2>&1 || { echo "  identify failed"; continue; }
     python -c "import json;d=json.load(open('$S/detected_object.json'));print('  task object', d['task_object'], '-> picked', d['best'], 'IoU %.2f' % d['best_iou'])"
 done; done; done
