@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Experiment outputs, videos and model files (keep these out of git)
+data/
+outputs/
+report_results_*/
+*.zip
+*.mp4
+*.npy
+*.npz
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.log
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store

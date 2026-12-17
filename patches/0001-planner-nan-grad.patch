@@ -1,0 +1,14 @@
+diff --git a/dream2flow/planner/trajectory_optimizer.py b/dream2flow/planner/trajectory_optimizer.py
+index daf6c62..6c5540e 100644
+--- a/dream2flow/planner/trajectory_optimizer.py
++++ b/dream2flow/planner/trajectory_optimizer.py
+@@ -128,7 +128,8 @@ class TrajectoryOptimizer(Planner):
+             # initial_particles_local: (T, N, 3)
+             transformed_positions = ee_se3 @ initial_particles_local
+             diffs = transformed_positions - target_particles_world
+-            distances = jnp.linalg.norm(diffs, axis=-1)
++            # eps keeps the gradient finite when a particle sits exactly on its target (e.g. t=0)
++            distances = jnp.sqrt(jnp.sum(diffs**2, axis=-1) + 1e-12)
+             
+             valid_distances = distances * valid_pairs_mask
+             valid_count = jnp.sum(valid_pairs_mask, axis=-1)

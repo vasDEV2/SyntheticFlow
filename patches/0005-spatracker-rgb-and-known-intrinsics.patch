@@ -1,0 +1,126 @@
+diff --git a/dream2flow/flow/depth/spatracker_depth_extractor.py b/dream2flow/flow/depth/spatracker_depth_extractor.py
+index bef11fe..7e26448 100644
+--- a/dream2flow/flow/depth/spatracker_depth_extractor.py
++++ b/dream2flow/flow/depth/spatracker_depth_extractor.py
+@@ -1,6 +1,8 @@
+ from dataclasses import dataclass
+ from pathlib import Path
+ from contextlib import nullcontext
++import json
++import os
+ import sys
+ 
+ import cv2
+@@ -12,7 +14,13 @@ from dream2flow.flow.depth.base import DepthExtractor, DepthExtractorConfig
+ 
+ @dataclass
+ class SpaTrackerDepthExtractorConfig(DepthExtractorConfig):
+-    pass
++    # OpenCV reads BGR; the SpaTrackerV2 models are trained on RGB (its own demo reads with decord = RGB).
++    rgb_input: bool = True
++    # Give the tracker's bundle adjustment the scene's true camera intrinsics (camera_calibration_info.json,
++    # scaled to the model's input size) instead of the intrinsics VGGT4Track guesses from the video.
++    use_known_intrinsics: bool = True
++    camera_name: str | None = None          # None: the only camera in camera_calibration_info.json
++    # Env overrides for A/B tests: D2F_SPATRACKER_BGR=1 (old colour order), D2F_SPATRACKER_PRED_INTRINSICS=1
+ 
+ 
+ class SpaTrackerDepthExtractor(DepthExtractor):
+@@ -70,11 +78,52 @@ class SpaTrackerDepthExtractor(DepthExtractor):
+             frames_list.append(frame)
+         cap.release()
+         frames_np = np.stack(frames_list)
++        rgb = self.config.rgb_input and os.environ.get("D2F_SPATRACKER_BGR", "0") != "1"
++        if rgb:
++            frames_np = frames_np[..., ::-1].copy()          # BGR (OpenCV) -> RGB (what the model expects)
+         video_frames = torch.from_numpy(frames_np)
+         video_frames = video_frames.permute(0, 3, 1, 2)
+-        return self.extract_depth_from_video(video_frames)
++        self._known_K = None
++        if self.config.use_known_intrinsics and os.environ.get("D2F_SPATRACKER_PRED_INTRINSICS", "0") != "1":
++            self._known_K = self._load_intrinsics(scene_dir)
++        self._info = {"colour_order": "RGB" if rgb else "BGR (OpenCV, as upstream)",
++                      "intrinsics": "known (camera_calibration_info.json)" if self._known_K is not None
++                      else "predicted by VGGT4Track"}
++        depth = self.extract_depth_from_video(video_frames)
++        try:
++            (Path(scene_dir) / "spatracker_info.json").write_text(json.dumps(self._info, indent=2))
++        except OSError:
++            pass
++        print(f"[spatracker] input {self._info['colour_order']}, intrinsics {self._info['intrinsics']}")
++        return depth
++
++    def _load_intrinsics(self, scene_dir: str):
++        path = Path(scene_dir) / "camera_calibration_info.json"
++        if not path.exists():
++            print(f"[spatracker] {path} not found: using predicted intrinsics")
++            return None
++        cal = json.loads(path.read_text())
++        name = self.config.camera_name or (next(iter(cal)) if len(cal) == 1 else None)
++        if name is None or name not in cal:
++            print(f"[spatracker] camera {name!r} not in {sorted(cal)}: using predicted intrinsics")
++            return None
++        return np.array(cal[name]["intrinsics"], dtype=np.float64)
++
++    @staticmethod
++    def _scale_intrinsics(K, H, W, target_size=518):
++        """K of the H x W video -> K of SpaTrackerV2's preprocessed frames (preprocess_image, mode 'crop')."""
++        new_w = target_size
++        new_h = int(round(H * (new_w / W) / 14) * 14)
++        sx, sy = new_w / W, new_h / H                        # resize is per axis (bicubic to new_h x new_w)
++        Ks = K.copy()
++        Ks[0, 0] *= sx; Ks[0, 2] *= sx
++        Ks[1, 1] *= sy; Ks[1, 2] *= sy
++        if new_h > target_size:                              # centre crop of tall frames
++            Ks[1, 2] -= (new_h - target_size) // 2
++        return Ks
+ 
+     def extract_depth_from_video(self, video_frames: torch.Tensor) -> torch.Tensor:
++        H0, W0 = int(video_frames.shape[2]), int(video_frames.shape[3])
+         video_frames = video_frames.to(dtype=torch.float32) / 255.0
+         video_frames = self._preprocess_image_fn(video_frames)[None]
+         video_frames = video_frames.to(self.device)
+@@ -97,6 +146,15 @@ class SpaTrackerDepthExtractor(DepthExtractor):
+         extrs = extrinsic.squeeze().cpu().numpy()
+         intrs = intrinsic.squeeze().cpu().numpy()
+         video_tensor = video_frames.squeeze()
++        known_K = getattr(self, "_known_K", None)
++        info = getattr(self, "_info", {})
++        info["predicted_fx_fy_cx_cy"] = [round(float(v), 2) for v in
++                                         (intrs[0, 0, 0], intrs[0, 1, 1], intrs[0, 0, 2], intrs[0, 1, 2])]
++        if known_K is not None:
++            Ks = self._scale_intrinsics(known_K, H0, W0)
++            info["known_fx_fy_cx_cy"] = [round(float(v), 2) for v in (Ks[0, 0], Ks[1, 1], Ks[0, 2], Ks[1, 2])]
++            info["model_input_hw"] = [int(video_tensor.shape[-2]), int(video_tensor.shape[-1])]
++            intrs = np.repeat(Ks[None].astype(intrs.dtype), intrs.shape[0], axis=0)
+         unc_metric = depth_conf.squeeze().cpu().numpy() > 0.5
+         del extrinsic, intrinsic, depth_map, depth_conf
+ 
+diff --git a/dream2flow/scripts/create_3d_flow.py b/dream2flow/scripts/create_3d_flow.py
+index 30df555..1022038 100644
+--- a/dream2flow/scripts/create_3d_flow.py
++++ b/dream2flow/scripts/create_3d_flow.py
+@@ -139,6 +139,10 @@ def _parse_args() -> argparse.Namespace:
+     parser.add_argument("--depth-frames")
+     parser.add_argument("--camera-calibration", dest="camera_calibration")
+     parser.add_argument("--camera-name")
++    parser.add_argument("--spatracker-bgr", action="store_true",
++                        help="feed SpaTrackerV2 OpenCV's BGR frames, as upstream did (default: RGB)")
++    parser.add_argument("--spatracker-predicted-intrinsics", action="store_true",
++                        help="let VGGT4Track's guessed intrinsics drive the tracker (default: the scene's known ones)")
+     parser.add_argument("--start-image")
+     parser.add_argument("--scene-data")
+     parser.add_argument("--language-instruction", dest="scene_data")
+@@ -290,7 +294,11 @@ def main() -> None:
+             device=device,
+         )
+     else:
+-        depth_extractor = SpaTrackerDepthExtractor(SpaTrackerDepthExtractorConfig(), device=device)
++        depth_extractor = SpaTrackerDepthExtractor(
++            SpaTrackerDepthExtractorConfig(camera_name=camera_name,
++                                           rgb_input=not args.spatracker_bgr,
++                                           use_known_intrinsics=not args.spatracker_predicted_intrinsics),
++            device=device)
+ 
+     generator = VideoFlowGenerator(depth_extractor=depth_extractor, device=device)
+     flow_result = generator.generate(

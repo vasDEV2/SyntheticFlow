@@ -1,0 +1,702 @@
+diff --git a/dream2flow/flow/generators/pnp_flow_generator.py b/dream2flow/flow/generators/pnp_flow_generator.py
+new file mode 100644
+index 0000000..f1e6a87
+--- /dev/null
++++ b/dream2flow/flow/generators/pnp_flow_generator.py
+@@ -0,0 +1,554 @@
++"""3D object flow from 2D point tracks + first-frame depth, via per-frame PnP (no video depth).
++
++Variant of VideoFlowGenerator for rigid objects. Region selection (GroundingDINO + SAM2), particle
++selection and 2D tracking (CoTracker3) are unchanged. Instead of reading a monocular depth estimate
++at every tracked pixel, it
++
++  1. lifts the query points to 3D once, using the (metric) depth of the first frame,
++  2. for every frame t, solves Perspective-n-Point (RANSAC + Levenberg-Marquardt refinement) for the
++     rigid transform T_t that best maps those 3D points onto the 2D tracks at t,
++  3. writes the flow as T_t applied to the first-frame points.
++
++So the flow is rigid by construction, tracks that slide off the object become RANSAC outliers instead
++of pulling the planner, and errors of video depth on thin or moving objects do not enter at all.
++Same idea as Track2Act (Bharadhwaj et al., ECCV 2024) and AVDC (Ko et al., ICLR 2024).
++
++Weak point: distance along the camera ray is only constrained by perspective (the apparent size and
++shape of the point set), so small objects far from the camera get noisier depth than lateral motion.
++"""
++from __future__ import annotations
++
++import json
++from dataclasses import dataclass
++from pathlib import Path
++
++import cv2
++import numpy as np
++import torch
++
++from dream2flow.camera import CameraCalibration
++from dream2flow.flow.generators.video_flow_generator import VideoFlowGenerator, VideoFlowGeneratorConfig
++from dream2flow.flow.object_flow import ObjectFlow
++from dream2flow.flow.object_flow_result import ObjectFlowResult
++
++
++@dataclass
++class PnPFlowGeneratorConfig(VideoFlowGeneratorConfig):
++    # PnP / RANSAC
++    ransac_reprojection_px: float = 4.0     # max reprojection error for a track to count as an inlier
++    ransac_iterations: int = 300
++    min_points: int = 6                     # visible tracks needed to attempt PnP in a frame
++    min_inliers: int = 6
++    min_inlier_fraction: float = 0.3        # of the visible tracks
++    max_step_translation_m: float = 0.30    # reject a pose that jumps more than this from the last good one
++    max_step_rotation_deg: float = 60.0
++    fill_gaps: bool = True                  # frames without a pose: interpolate between good frames, hold at the end
++    ban_after_outlier_frames: int = 3       # drop a track for good after this many consecutive outlier frames
++                                            # (0 = never). Tracks that slid onto the gripper or background
++                                            # rarely come back, and banning them before they outnumber the
++                                            # real tracks keeps RANSAC on the object.
++    # Distance along the camera ray is the weak direction of PnP: it comes only from the apparent size
++    # of the point pattern. When few points stay visible over a small image area (object inside a basket:
++    # wall hides the bottom, fingers hide the top) sub-pixel track noise moves the pose tens of cm toward
++    # or away from the camera while its 2D projection stays right. Below this conditioning ratio
++    # (inlier spread * sqrt(inliers), relative to frame 0) the object's distance from the camera is held
++    # at the last well-conditioned value and only the direction (the 2D position) is taken from PnP.
++    depth_hold_below: float = 0.4
++    use_visibility: bool = True             # drop tracks CoTracker marks as occluded before PnP
++    # CoTracker input: upstream passes frames in [0, 1]; CoTracker3 itself expects [0, 255].
++    # Kept at 1.0 by default so tracking is identical to the original pipeline; set 255 to test the fix.
++    cotracker_input_scale: float = 1.0
++    particle_ratio: float = 0.05            # 5x upstream: PnP needs enough visible points per frame on thin objects
++    # End the flow when the object starts to get occluded (e.g. lowered into a basket behind its wall).
++    # After that the 2D tracks of hidden points are guesses and the PnP pose drifts, mostly along the
++    # camera ray. A frame counts as occluded when, after the object has moved, either
++    #   - >= occlusion_fraction of its points (posed by PnP) lie behind the static scene of frame 0
++    #     (first-frame depth; robot pixels and the object's own start footprint are ignored) or outside
++    #     the image, or
++    #   - CoTracker marks fewer than min_visible_fraction of the points visible, or
++    #   - fewer than min_support_fraction of all points still follow the object (PnP inliers; banned and
++    #     failed tracks count against it). This is what catches occlusion by the gripper/arm: CoTracker
++    #     often keeps hidden points "visible" but frozen or sliding, so they stop agreeing with the pose.
++    # The flow ends at the first frame of occlusion_persist_frames consecutive occluded frames.
++    # Object mask through the whole video (SAM2 video predictor, started from the frame-0 region mask).
++    # A track counts as visible only while it lies on this mask. CoTracker keeps hidden points "visible"
++    # and parks them on the occluding edge (basket rim, fingers), where they pile up; the mask drops them.
++    # The flow also ends when, after the lift, the share of tracks on the mask falls below
++    # mask_drop_ratio of what it was right after the lift (object going into the basket / behind something).
++    use_video_mask: bool = True
++    # Keep only points on the part of the object that is still visible: after each solved frame, every
++    # point is placed where the rigid pose says it is; if that spot is off the SAM2 mask for
++    # hide_after_frames frames in a row (hidden behind the basket wall, the fingers, ...), the point is
++    # dropped for the rest of the video, wherever CoTracker puts it (CoTracker tends to slide hidden points
++    # onto the visible part of the object, where they pile up at its edge).
++    drop_hidden_points: bool = True
++    hide_after_frames: int = 2
++    video_mask_dilate_px: int = 4
++    mask_drop_ratio: float = 0.0      # 0 = off (covered by displaced_fraction_stop)
++    sam2_video_model: str = "facebook/sam2-hiera-large"
++    # Visible size of the object: SAM2 mask area x (camera distance)^2, so moving toward/away from the
++    # camera does not change it. Hidden points tend to slide onto the still-visible part of the object, so
++    # "share of tracks on the mask" stays high while the object sinks behind a wall; the mask area does
++    # not. Occluded when it falls below mask_area_drop_ratio x its largest value since the lift.
++    mask_area_drop_ratio: float = 0.0  # 0 = off: too sensitive (rotation, fingers) - ended flows early
++    stop_on_occlusion: bool = True
++    occlusion_fraction: float = 0.25
++    min_visible_fraction: float = 0.4
++    min_support_fraction: float = 0.5
++    occlusion_depth_margin_m: float = 0.02   # a point is "behind" if deeper than the scene surface by this
++    occlusion_persist_frames: int = 3
++    # Where to cut once an occlusion is confirmed: walk back from the detection through the frames in which
++    # the signal that fired kept falling (3-frame median, steps larger than occlusion_onset_eps of its value
++    # after the lift). The first frame of that decline is where the object starts getting occluded; the
++    # flow keeps frames up to the one before it. cut_at_onset=False cuts where it was detected.
++    cut_at_onset: bool = False        # cut where the stop is confirmed (looser); True = go back to its start
++    occlusion_onset_eps: float = 0.02
++    # For the visible-size signal the start is defined by level: going back from the detection, the first
++    # frame of the unbroken stretch in which the size is below occlusion_onset_level x its peak.
++    occlusion_onset_level: float = 0.95
++    # Safety margin: the flow ends this many frames before the occlusion starts.
++    occlusion_margin_frames: int = 0
++    # Main stop rule: the share of points that were being tracked right after the lift (median of the first
++    # 5 lifted frames) and are no longer usable in this frame - hidden, off the object's mask, dropped as
++    # outliers - reaches displaced_fraction_stop, for occlusion_persist_frames frames in a row.
++    displaced_fraction_stop: float = 0.5
++    # End the flow once the object has been put down: after it was lifted and came down again by
++    # placed_min_descent_m from its highest point, the median 2D track speed stays below placed_still_px
++    # per frame for placed_persist_frames frames. What follows in the video (gripper opening and moving
++    # away) carries no object motion, but tracks near the fingers get dragged up with them, the point
++    # pattern stretches, and PnP reads that as the object moving toward the camera.
++    stop_when_placed: bool = True
++    placed_still_px: float = 1.5
++    placed_persist_frames: int = 4
++    placed_min_descent_m: float = 0.03
++    occlusion_after_lift_m: float = 0.03     # only check once the object was lifted this high above its start
++                                             # (robot-base z), so the gripper covering it at the grasp and
++                                             # PnP jitter while it still stands on the table do not count
++
++
++class PnPVideoFlowGenerator(VideoFlowGenerator):
++    def __init__(self, device: str = "cpu", config: PnPFlowGeneratorConfig | None = None,
++                 region_selector=None, particle_tracker=None) -> None:
++        super().__init__(depth_extractor=None, device=device, config=config or PnPFlowGeneratorConfig(),
++                         region_selector=region_selector, particle_tracker=particle_tracker)
++
++    # ------------------------------------------------------------------ 2D tracks
++    def _track_2d(self, video_frames: torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
++        """CoTracker on the video; returns tracks (T, N, 2) and visibility (T, N)."""
++        tracker = self._particle_tracker
++        rgb = video_frames.float().permute(0, 3, 1, 2) * self.config.cotracker_input_scale
++        tracks, vis = tracker._offline_cotracker(video=rgb.unsqueeze(0), queries=tracker._query_points)
++        return (tracks.squeeze(0).detach().cpu().numpy().astype(np.float64),
++                vis.squeeze(0).detach().cpu().numpy().astype(bool))
++
++    # ------------------------------------------------------------------ object mask per frame
++    def _video_masks(self, video_frames: torch.Tensor, mask0: np.ndarray) -> np.ndarray:
++        """(T, H, W) bool object masks, SAM2 video propagation from the frame-0 mask."""
++        import tempfile
++        from hydra import initialize_config_module
++        from hydra.core.global_hydra import GlobalHydra
++        from sam2.sam2_video_predictor import SAM2VideoPredictor
++
++        GlobalHydra.instance().clear()
++        initialize_config_module("sam2", version_base="1.2")
++        pred = SAM2VideoPredictor.from_pretrained(self.config.sam2_video_model, device=self.device)
++        frames = (video_frames.detach().float().cpu().numpy() * 255).clip(0, 255).astype(np.uint8)
++        T, H, W = frames.shape[:3]
++        masks = np.zeros((T, H, W), bool)
++        with tempfile.TemporaryDirectory() as d:
++            for i, f in enumerate(frames):
++                cv2.imwrite(f"{d}/{i:05d}.jpg", cv2.cvtColor(f, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 95])
++            with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=str(self.device).startswith("cuda")):
++                state = pred.init_state(video_path=d, offload_video_to_cpu=True)
++                pred.add_new_mask(state, frame_idx=0, obj_id=1, mask=torch.from_numpy(mask0))
++                for t, _, logits in pred.propagate_in_video(state):
++                    masks[t] = (logits[0, 0] > 0).float().cpu().numpy() > 0.5
++        del pred
++        if str(self.device).startswith("cuda"):
++            torch.cuda.empty_cache()
++        return masks
++
++    @staticmethod
++    def _on_mask(tracks: np.ndarray, masks: np.ndarray, dilate_px: int) -> np.ndarray:
++        """(T, N) bool: track lies on the (dilated) object mask of its frame."""
++        T, N = tracks.shape[:2]
++        H, W = masks.shape[1:]
++        k = np.ones((2 * dilate_px + 1, 2 * dilate_px + 1), np.uint8) if dilate_px > 0 else None
++        on = np.zeros((T, N), bool)
++        for t in range(T):
++            m = masks[t].astype(np.uint8)
++            if k is not None:
++                m = cv2.dilate(m, k)
++            uv = tracks[t]
++            fin = np.isfinite(uv).all(1)
++            u = np.clip(np.round(np.nan_to_num(uv[:, 0])).astype(int), 0, W - 1)
++            v = np.clip(np.round(np.nan_to_num(uv[:, 1])).astype(int), 0, H - 1)
++            inside = fin & (uv[:, 0] >= 0) & (uv[:, 0] < W) & (uv[:, 1] >= 0) & (uv[:, 1] < H)
++            on[t] = inside & (m[v, u] > 0)
++        return on
++
++    # ------------------------------------------------------------------ PnP
++    def _solve_poses(self, P0_cam: np.ndarray, tracks: np.ndarray, vis: np.ndarray, K: np.ndarray, masks=None):
++        cfg = self.config
++        T = tracks.shape[0]
++        rvecs = np.zeros((T, 3))
++        tvecs = np.zeros((T, 3))
++        ok = np.zeros(T, bool)
++        ok[0] = True                                     # frame 0: identity by definition
++        report = [{"frame": 0, "ok": True, "visible": int(vis[0].sum()), "inliers": int(len(P0_cam)),
++                   "reprojection_px": 0.0, "translation_cm": 0.0, "rotation_deg": 0.0}]
++        last_r, last_t = np.zeros(3), np.zeros(3)
++        N = tracks.shape[1]
++        c0 = P0_cam.mean(0)
++        uv0 = tracks[0][np.isfinite(tracks[0]).all(1)]
++        cond0 = np.sqrt(((uv0 - uv0.mean(0)) ** 2).sum(1).mean()) * np.sqrt(len(uv0))
++        last_dist = np.linalg.norm(c0)
++        outlier_run = np.zeros(N, int)
++        banned = np.zeros(N, bool)
++        hidden_run = np.zeros(N, int)
++        gone = np.zeros(N, bool)                         # dropped for good: hidden according to the pose
++        self._alive = np.ones(T)
++        use_hide = cfg.drop_hidden_points and masks is not None
++        kd = np.ones((2 * cfg.video_mask_dilate_px + 1,) * 2, np.uint8)
++        for t in range(1, T):
++            sel = np.isfinite(tracks[t]).all(1) & ~banned
++            if cfg.use_visibility:
++                sel &= vis[t]
++            row = {"frame": t, "ok": False, "visible": int(sel.sum()), "inliers": 0}
++            if sel.sum() >= cfg.min_points:
++                obj, img = P0_cam[sel], tracks[t][sel]
++                found, r, tv, inl = cv2.solvePnPRansac(
++                    obj, img, K, None, rvec=last_r.copy().reshape(3, 1), tvec=last_t.copy().reshape(3, 1),
++                    useExtrinsicGuess=True, iterationsCount=cfg.ransac_iterations,
++                    reprojectionError=cfg.ransac_reprojection_px, confidence=0.999, flags=cv2.SOLVEPNP_ITERATIVE)
++                n_in = 0 if inl is None else len(inl)
++                row["inliers"] = n_in
++                if found and n_in >= max(cfg.min_inliers, cfg.min_inlier_fraction * sel.sum()):
++                    inl = inl.ravel()
++                    r, tv = cv2.solvePnPRefineLM(obj[inl], img[inl], K, None, r, tv)
++                    r, tv = r.ravel(), tv.ravel()
++                    dt = np.linalg.norm(tv - last_t)
++                    dr = np.degrees(np.linalg.norm(cv2.Rodrigues(cv2.Rodrigues(r)[0] @ cv2.Rodrigues(last_r)[0].T)[0]))
++                    proj, _ = cv2.projectPoints(obj[inl], r, tv, K, None)
++                    row["reprojection_px"] = float(np.median(np.linalg.norm(proj.reshape(-1, 2) - img[inl], axis=1)))
++                    uvi = img[inl]
++                    cond = np.sqrt(((uvi - uvi.mean(0)) ** 2).sum(1).mean()) * np.sqrt(len(uvi)) / max(cond0, 1e-9)
++                    row["conditioning"] = round(float(cond), 3)
++                    if cond < cfg.depth_hold_below:
++                        c = cv2.Rodrigues(r)[0] @ c0 + tv          # object centre in camera frame
++                        tv = tv + (last_dist / np.linalg.norm(c) - 1.0) * c   # slide along its own ray
++                        row["depth_held"] = True
++                        dt = np.linalg.norm(tv - last_t)
++                    if dt <= cfg.max_step_translation_m and dr <= cfg.max_step_rotation_deg:
++                        ok[t], last_r, last_t = True, r, tv
++                        last_dist = np.linalg.norm(cv2.Rodrigues(r)[0] @ c0 + tv)
++                        if cfg.ban_after_outlier_frames > 0:
++                            idx = np.flatnonzero(sel)
++                            pr, _ = cv2.projectPoints(obj, r, tv, K, None)
++                            err = np.linalg.norm(pr.reshape(-1, 2) - img, axis=1)
++                            is_out = err > cfg.ransac_reprojection_px
++                            outlier_run[idx[is_out]] += 1
++                            outlier_run[idx[~is_out]] = 0
++                            newly = (outlier_run >= cfg.ban_after_outlier_frames) & ~banned
++                            banned |= newly
++                            if newly.any():
++                                row["banned_now"] = int(newly.sum())
++                        if use_hide:
++                            H, W = masks.shape[1:]
++                            m = cv2.dilate(masks[t].astype(np.uint8), kd) > 0
++                            pa, _ = cv2.projectPoints(P0_cam, r, tv, K, None)
++                            pa = pa.reshape(-1, 2)
++                            ui, vi = np.round(pa[:, 0]).astype(int), np.round(pa[:, 1]).astype(int)
++                            inside = (ui >= 0) & (ui < W) & (vi >= 0) & (vi < H)
++                            on = np.zeros(N, bool)
++                            on[inside] = m[vi[inside], ui[inside]]
++                            hidden_run[~on] += 1
++                            hidden_run[on] = 0
++                            now = (hidden_run >= cfg.hide_after_frames) & ~gone
++                            gone |= now
++                            banned |= gone
++                            if now.any():
++                                row["hidden_now"] = int(now.sum())
++                    else:
++                        row["rejected"] = f"jump {dt*100:.1f} cm / {dr:.1f} deg"
++            rvecs[t], tvecs[t] = last_r, last_t          # failed frames hold the last good pose
++            row["ok"] = bool(ok[t])
++            row["banned_total"] = int(banned.sum())
++            self._alive[t] = 1.0 - gone.mean()
++            row["alive_pct"] = round(float(self._alive[t]) * 100, 1)
++            row["translation_cm"] = float(np.linalg.norm(last_t) * 100)
++            row["rotation_deg"] = float(np.degrees(np.linalg.norm(last_r)))
++            report.append(row)
++        return rvecs, tvecs, ok, report
++
++    @staticmethod
++    def _fill_gaps(rvecs, tvecs, ok):
++        """Interpolate poses between solved frames (slerp + lerp); hold the last solved pose after it."""
++        from scipy.spatial.transform import Rotation, Slerp
++
++        good = np.flatnonzero(ok)
++        rv, tv = rvecs.copy(), tvecs.copy()
++        filled = ~ok.copy()
++        if len(good) >= 2:
++            slerp = Slerp(good, Rotation.from_rotvec(rvecs[good]))
++            inside = np.arange(good[0], good[-1] + 1)
++            rv[inside] = slerp(inside).as_rotvec()
++            for k in range(3):
++                tv[inside, k] = np.interp(inside, good, tvecs[good, k])
++        rv[good[-1]:], tv[good[-1]:] = rvecs[good[-1]], tvecs[good[-1]]
++        return rv, tv, filled
++
++    # ------------------------------------------------------------------ occlusion
++    def _occlusion_end(self, P0_cam, rvecs, tvecs, vis, support, K, E, scene_depth, ignore, on_mask=None,
++                       vis_cotracker=None, mask_area=None, used=None):
++        """Detect occlusion after the lift and find where it started.
++
++        Returns ((cut, info), rows): cut = number of frames to keep (None if never occluded); info has
++        detected_frame, onset_frame (first occluded frame), reason, signal."""
++        cfg = self.config
++        H, W = scene_depth.shape
++        T, N = len(rvecs), len(P0_cam)
++        z0 = (P0_cam @ E[:3, :3].T + E[:3, 3])[:, 2].mean()
++        sig = {k: np.full(T, np.nan) for k in ("mask", "visible", "support", "in_front", "area", "alive", "used")}
++        alive = getattr(self, "_alive", None)
++        area_peak = None
++        lifted = np.zeros(T, bool)
++        armed, run, det, why_det, rows = False, 0, None, None, []
++        ref = {}
++        for t in range(T):
++            Pc = P0_cam @ cv2.Rodrigues(rvecs[t])[0].T + tvecs[t]
++            armed = armed or (Pc @ E[:3, :3].T + E[:3, 3])[:, 2].mean() - z0 >= cfg.occlusion_after_lift_m
++            lifted[t] = armed
++            z = Pc[:, 2]
++            u = K[0, 0] * Pc[:, 0] / np.maximum(z, 1e-6) + K[0, 2]
++            v = K[1, 1] * Pc[:, 1] / np.maximum(z, 1e-6) + K[1, 2]
++            inside = (z > 0) & (u >= 0) & (u <= W - 1) & (v >= 0) & (v <= H - 1)
++            ui, vi = np.clip(np.round(u).astype(int), 0, W - 1), np.clip(np.round(v).astype(int), 0, H - 1)
++            d = scene_depth[vi, ui]
++            known = inside & (d > 0) & ~ignore[vi, ui]
++            behind = known & (z > d + cfg.occlusion_depth_margin_m)
++            occ = float((behind.sum() + (~inside).sum()) / N)
++            visf = float((vis if vis_cotracker is None else vis_cotracker)[t].mean())   # CoTracker's own flag
++            onf = float(on_mask[t].mean()) if on_mask is not None else None
++            if mask_area is not None:
++                sig["area"][t] = float(mask_area[t]) * float(np.linalg.norm(Pc.mean(0))) ** 2
++            sig["visible"][t], sig["support"][t], sig["in_front"][t] = visf, float(support[t]), 1.0 - occ
++            if used is not None:
++                sig["used"][t] = float(used[t])
++            if alive is not None and on_mask is not None and self.config.drop_hidden_points:
++                sig["alive"][t] = float(alive[t])
++            if onf is not None:
++                sig["mask"][t] = onf
++            if armed and len(ref) == 0:                     # reference values right after the lift
++                n_l = int(lifted[: t + 1].sum())
++                if n_l >= 5:
++                    w = np.flatnonzero(lifted[: t + 1])[:5]
++                    ref = {k: float(np.nanmedian(v[w])) for k, v in sig.items() if np.isfinite(v[w]).any()}
++            why = []
++            area_sm = None
++            if mask_area is not None and armed and len(ref) > 0 and cfg.mask_area_drop_ratio > 0:
++                area_sm = float(np.nanmedian(sig["area"][max(0, t - 2): t + 1]))
++                area_peak = area_sm if area_peak is None else max(area_peak, area_sm)
++                ref["area"] = area_peak                     # largest visible size since the lift
++                if area_sm < cfg.mask_area_drop_ratio * area_peak:
++                    why.append(("area", f"visible object area down to {area_sm / area_peak * 100:.0f}% of its size "
++                                        f"after the lift (SAM2 mask)"))
++            disp = None
++            if used is not None and ref.get("used", 0) > 0:
++                disp = 1.0 - min(1.0, sig["used"][t] / ref["used"])
++                if cfg.displaced_fraction_stop > 0 and disp >= cfg.displaced_fraction_stop:
++                    why.append(("used", f"{disp*100:.0f}% of the points tracked after the lift are displaced/lost "
++                                        f"({int(sig['used'][t])} of {ref['used']:.0f} left)"))
++            if armed and occ >= cfg.occlusion_fraction:
++                why.append(("in_front", f"{occ*100:.0f}% of points behind the scene / out of view"))
++            if armed and visf < cfg.min_visible_fraction:
++                why.append(("visible", f"only {visf*100:.0f}% of tracks visible"))
++            if cfg.mask_drop_ratio > 0 and np.isfinite(sig["alive"][t]) and ref.get("alive", 0) > 0 and sig["alive"][t] < cfg.mask_drop_ratio * ref["alive"]:
++                why.append(("alive", f"only {sig['alive'][t]*100:.0f}% of points still on the visible part "
++                                     f"(was {ref['alive']*100:.0f}% after the lift)"))
++            if cfg.mask_drop_ratio > 0 and onf is not None and ref.get("mask", 0) > 0 and onf < cfg.mask_drop_ratio * ref["mask"]:
++                why.append(("mask", f"only {onf*100:.0f}% of tracks on the object mask (was {ref['mask']*100:.0f}% after the lift)"))
++            if armed and support[t] < cfg.min_support_fraction:
++                why.append(("support", f"only {support[t]*100:.0f}% of tracks still follow the object"))
++            run = run + 1 if why else 0
++            rows.append({"displaced_pct": None if disp is None else round(disp * 100, 1),
++                         "on_mask_pct": None if onf is None else round(onf * 100, 1),
++                         "mask_area_px": None if mask_area is None else int(mask_area[t]),
++                         "visible_size_pct": None if (area_sm is None or not area_peak) else round(area_sm / area_peak * 100, 1),
++                         "occluded_pct": round(occ * 100, 1), "visible_pct": round(visf * 100, 1),
++                         "support_pct": round(float(support[t]) * 100, 1),
++                         "lifted": bool(armed), "occluded": bool(why)})
++            if det is None and run >= max(1, cfg.occlusion_persist_frames):
++                det, why_det = t - run + 1, why[0]
++        if det is None:
++            return (None, None), rows
++
++        # walk back from the detection to where the occlusion started
++        key, reason = why_det
++        first_lift = int(np.flatnonzero(lifted)[0])
++        lo = min(first_lift + 5, det)                       # never cut before the reference window
++        r = ref.get(key, np.nan)
++        onset = det
++        if cfg.cut_at_onset and np.isfinite(r) and r > 0:
++            x = sig[key]
++            sm = np.array([np.nanmedian(x[max(0, t - 1): t + 2]) for t in range(T)]) / r
++            t = det
++            if key == "area":                               # size below 95% of its peak, unbroken back to here
++                while t > lo and sm[t - 1] < cfg.occlusion_onset_level:
++                    t -= 1
++            else:                                           # still falling, going backwards
++                while t > lo and sm[t - 1] > sm[t] + cfg.occlusion_onset_eps:
++                    t -= 1
++            onset = t
++        cut = max(lo, onset - (cfg.occlusion_margin_frames if cfg.cut_at_onset else 0))
++        for row_t in range(onset, det):
++            rows[row_t]["occluded"] = True
++        info = {"detected_frame": int(det), "onset_frame": int(onset), "reason": reason, "signal": key,
++                "margin_frames": int(onset - cut)}
++        return (cut, info), rows
++
++    def _placed_end(self, P0_cam, rvecs, tvecs, tracks, vis, E):
++        """First frame of the first still run after lift + descent (None if never)."""
++        cfg = self.config
++        T = len(rvecs)
++        z = np.array([((P0_cam @ cv2.Rodrigues(rvecs[t])[0].T + tvecs[t]) @ E[:3, :3].T + E[:3, 3])[:, 2].mean()
++                      for t in range(T)])
++        speed = np.full(T, np.inf)
++        for t in range(1, T):
++            m = vis[t] & vis[t - 1] & np.isfinite(tracks[t]).all(1) & np.isfinite(tracks[t - 1]).all(1)
++            if m.sum() >= 3:
++                speed[t] = float(np.median(np.linalg.norm(tracks[t][m] - tracks[t - 1][m], axis=1)))
++        lifted, peak, run = False, -np.inf, 0
++        rows = []
++        for t in range(T):
++            lifted = lifted or z[t] - z[0] >= cfg.occlusion_after_lift_m
++            peak = max(peak, z[t]) if lifted else peak
++            down = lifted and peak - z[t] >= cfg.placed_min_descent_m
++            still = down and speed[t] < cfg.placed_still_px
++            run = run + 1 if still else 0
++            rows.append({"track_speed_px": None if not np.isfinite(speed[t]) else round(speed[t], 2),
++                         "height_cm": round(float(z[t] - z[0]) * 100, 1)})
++            if run >= max(1, cfg.placed_persist_frames):
++                return t - run + 1, rows
++        return None, rows
++
++    # ------------------------------------------------------------------ main
++    def generate(self, output_dir: str, start_image: torch.Tensor, camera: CameraCalibration, camera_name: str,
++                 instruction: str, object_name: str, video_frames: torch.Tensor, initial_depth: torch.Tensor,
++                 **kwargs) -> ObjectFlowResult:
++        out = Path(output_dir)
++        out.mkdir(parents=True, exist_ok=True)
++        initial_depth = initial_depth.to(dtype=torch.float32, device=self.device)
++        self._save_rgb_if_needed(out, start_image)
++        self._save_camera_if_needed(out, camera)
++
++        intrinsics, extrinsics = camera.get_camera_calibration(camera_name)
++        intrinsics, extrinsics = intrinsics.to(self.device), extrinsics.to(self.device)
++
++        # same region + particle selection as the original, with first-frame depth as the validity mask
++        pixel_coords, region_mask = self._get_tracked_particle_image_coordinates(
++            output_dir=out, object_name=object_name, initial_rgb_img_torch=start_image,
++            initial_depth_arr_torch=initial_depth, valid_estimated_depth_mask=initial_depth > 0,
++            camera_intrinsics=intrinsics, camera_extrinsics=extrinsics)
++
++        query = torch.stack((torch.zeros_like(pixel_coords[:, 0]), pixel_coords[:, 0], pixel_coords[:, 1]), dim=1)
++        self._particle_tracker.initialize_tracking(query)
++        tracks, vis = self._track_2d(video_frames.to(self.device))
++        on_mask, vis_cotracker, mask_area, masks = None, vis, None, None
++        if self.config.use_video_mask:
++            try:
++                rm0 = np.asarray(torch.as_tensor(region_mask).cpu()).astype(bool).reshape(tuple(video_frames.shape[1:3]))
++                masks = self._video_masks(video_frames, rm0)
++                on_mask = self._on_mask(tracks, masks, self.config.video_mask_dilate_px)
++                mask_area = masks.reshape(len(masks), -1).sum(1)
++                vis = vis & on_mask                         # hidden = off the object's mask
++                if self.config.save_intermediate_results:
++                    np.savez_compressed(out / "object_masks_video.npz", masks=np.packbits(masks, axis=-1),
++                                        shape=np.array(masks.shape))
++            except Exception as e:                          # no SAM2 video predictor: fall back to CoTracker visibility
++                print(f"[pnp] object mask tracking unavailable ({type(e).__name__}: {e}); using CoTracker visibility")
++
++        K = intrinsics.detach().cpu().numpy().astype(np.float64)
++        E = extrinsics.detach().cpu().numpy().astype(np.float64)       # camera -> base (OpenCV axes)
++        uv0 = pixel_coords.detach().cpu().numpy().astype(np.float64)
++        z0 = initial_depth.detach().cpu().numpy()[uv0[:, 1].astype(int), uv0[:, 0].astype(int)].astype(np.float64)
++        P0_cam = np.stack([(uv0[:, 0] - K[0, 2]) * z0 / K[0, 0], (uv0[:, 1] - K[1, 2]) * z0 / K[1, 1], z0], 1)
++
++        rvecs, tvecs, ok, report = self._solve_poses(P0_cam, tracks, vis, K, masks)
++        filled = np.zeros(len(ok), bool)
++        if self.config.fill_gaps:
++            rvecs, tvecs, filled = self._fill_gaps(rvecs, tvecs, ok)
++            for row, f in zip(report, filled):
++                if f:
++                    row["filled"] = "interpolated" if row["frame"] < np.flatnonzero(ok).max() else "held"
++
++        T, N = tracks.shape[:2]
++        T_full = T
++        stop = None
++        if self.config.stop_when_placed:
++            end_p, p_rows = self._placed_end(P0_cam, rvecs, tvecs, tracks, vis, E)
++            for row, o in zip(report, p_rows):
++                row.update(o)
++            if end_p is not None and end_p >= 2:
++                stop = {"frame": int(end_p), "of": int(T),
++                        "reason": "object put down (tracks still after it was lowered)", "kind": "placed"}
++                T = end_p
++        if self.config.stop_on_occlusion:
++            scene_depth = initial_depth.detach().cpu().numpy().astype(np.float64)
++            ignore = np.zeros(scene_depth.shape, bool)
++            ignore_mask = kwargs.get("ignore_mask")            # e.g. robot pixels at frame 0 (robot_mask.png)
++            if ignore_mask is not None:
++                ignore |= np.asarray(torch.as_tensor(ignore_mask).cpu()).astype(bool).reshape(ignore.shape)
++            if region_mask is not None:                       # where the object itself was at frame 0
++                rm = np.asarray(torch.as_tensor(region_mask).cpu()).astype(np.uint8).reshape(ignore.shape)
++                ignore |= cv2.dilate(rm, np.ones((15, 15), np.uint8)).astype(bool)
++            # with the object mask, hidden points are already out of PnP: count agreement among the visible ones
++            denom = (lambda r: max(r["visible"], 1)) if on_mask is not None else (lambda r: N)
++            support = np.array([1.0 if r["frame"] == 0 else (r["inliers"] / denom(r) if ok[r["frame"]] else 0.0)
++                                for r in report])
++            (end, occ_info), occ_rows = self._occlusion_end(P0_cam, rvecs, tvecs, vis, support, K, E, scene_depth, ignore, on_mask,
++                                                          vis_cotracker, mask_area,
++                                                          np.array([N if r["frame"] == 0 else r["visible"] for r in report]))
++            for row, o in zip(report, occ_rows):
++                row.update(o)
++            if end is not None and 2 <= end < T:
++                stop = {**occ_info, "frame": int(end), "of": int(T_full), "kind": "occlusion",
++                        "reason": (f"stopped at frame {occ_info['detected_frame']}: {occ_info['reason']}"
++                                   if occ_info["onset_frame"] == occ_info["detected_frame"] else
++                                   f"stopped before the occlusion: it starts at frame {occ_info['onset_frame']} "
++                                   f"(confirmed at {occ_info['detected_frame']}: {occ_info['reason']})")}
++                T = end
++            elif end is not None and end < 2 and stop is None:
++                stop = {"frame": int(end), "of": int(T_full), "reason": occ_info["reason"],
++                        "ignored": "occluded from the start"}
++        positions = np.zeros((T, N, 3))
++        for t in range(T):
++            R = cv2.Rodrigues(rvecs[t])[0]
++            Pc = P0_cam @ R.T + tvecs[t]
++            positions[t] = Pc @ E[:3, :3].T + E[:3, 3]
++        # rigid: all points valid wherever a pose exists (solved or filled). Frames with neither are left
++        # invalid; the planner would otherwise keep them at its initial guess (the start pose).
++        valid = np.repeat((ok | filled)[:T, None], N, axis=1)
++
++        flow = ObjectFlow(position=torch.tensor(positions, dtype=torch.float32, device=self.device),
++                          valid_mask=torch.tensor(valid, device=self.device))
++        flow.initialize_color()
++
++        if self.config.save_intermediate_results:
++            torch.save(torch.tensor(tracks, dtype=torch.float32), out / "tracks_2d.pt")
++            torch.save(torch.tensor(vis), out / "tracks_visibility.pt")
++            good = [r for r in report if r["ok"] and 0 < r["frame"] < T]
++            summary = {
++                "method": "pnp", "frames": int(T), "video_frames": int(T_full), "points": int(N),
++                "ended_early": stop,
++                "pose_ok_pct": float(ok[:T].mean() * 100),
++                "pose_filled_pct": float(filled[:T].mean() * 100),
++                "longest_filled_run": int(max((len(r) for r in np.split(filled[:T], np.flatnonzero(~filled[:T])) if len(r)), default=0)),
++                "median_inlier_pct": float(np.median([r["inliers"] / max(r["visible"], 1) * 100 for r in good])) if good else None,
++                "median_reprojection_px": float(np.median([r["reprojection_px"] for r in good])) if good else None,
++                "config": {k: v for k, v in vars(self.config).items() if isinstance(v, (int, float, bool, str))},
++            }
++            (out / "pnp_report.json").write_text(json.dumps({"summary": summary, "per_frame": report}, indent=2))
++
++        return ObjectFlowResult(flow=flow, initial_pixel_coords=pixel_coords, region_mask=region_mask,
++                                pixel_trajectories=torch.tensor(tracks[:T], dtype=torch.float32))
+diff --git a/dream2flow/scripts/create_3d_flow_pnp.py b/dream2flow/scripts/create_3d_flow_pnp.py
+new file mode 100644
+index 0000000..3f9498e
+--- /dev/null
++++ b/dream2flow/scripts/create_3d_flow_pnp.py
+@@ -0,0 +1,136 @@
++"""Create a 3D object flow with the PnP variant (2D tracks + first-frame depth; no video depth model).
++
++Same scene directory and outputs as create_3d_flow (object_flow_result.pt, tracks_2d.pt,
++tracks_visibility.pt, region_bbox.png, region_mask.png) plus pnp_report.json. The planner
++(plan_and_visualize_flow) consumes the result unchanged.
++
++Example:
++  python -m dream2flow.scripts.create_3d_flow_pnp --scene-dir data/my_scene --camera-name agentview
++"""
++from __future__ import annotations
++
++import argparse
++import json
++from pathlib import Path
++
++import torch
++
++from dream2flow.camera import CameraCalibration
++from dream2flow.flow.generators.pnp_flow_generator import PnPFlowGeneratorConfig, PnPVideoFlowGenerator
++from dream2flow.scripts.create_3d_flow import _load_rgb_image, _load_scene_data_config, _load_tensor
++from dream2flow.video.playback import PlaybackVideoSource
++
++
++def parse_args():
++    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    p.add_argument("--scene-dir", required=True)
++    p.add_argument("--camera-name", required=True)
++    p.add_argument("--video-path", default="rgb.mp4", help="relative to the scene dir unless absolute")
++    p.add_argument("--output-path", default="object_flow_result.pt")
++    p.add_argument("--object-name", help="override object_name from scene_data.yaml")
++    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
++    p.add_argument("--ransac-px", type=float, default=4.0, help="RANSAC inlier threshold (pixels)")
++    p.add_argument("--min-inlier-fraction", type=float, default=0.3)
++    p.add_argument("--particle-ratio", type=float, default=0.05, help="share of mask pixels tracked (upstream uses 0.01)")
++    p.add_argument("--no-visibility", action="store_true", help="also use tracks CoTracker marks as occluded")
++    p.add_argument("--cotracker-input-scale", type=float, default=1.0,
++                   help="1.0 = same as upstream (frames in [0,1]); 255 = CoTracker's documented input range")
++    o = p.add_argument_group("end the flow when the object gets occluded")
++    o.add_argument("--no-stop-when-placed", action="store_true",
++                   help="keep the frames after the object was put down (gripper opening and leaving)")
++    o.add_argument("--placed-still-px", type=float, default=1.5,
++                   help="median track motion per frame below which the put-down object counts as still")
++    o.add_argument("--no-video-mask", action="store_true",
++                   help="don't track the object mask with SAM2 (then only CoTracker decides what is hidden)")
++    o.add_argument("--displaced-fraction", type=float, default=0.5,
++                   help="MAIN RULE: end when this share of the points tracked right after the lift is displaced/lost")
++    o.add_argument("--mask-drop-ratio", type=float, default=0.0,
++                   help="end when the share of tracks on the object mask falls below this x its value after the lift")
++    o.add_argument("--mask-area-drop-ratio", type=float, default=0.0,
++                   help="end when the object's visible size (SAM2 mask area, distance-corrected) falls below this "
++                        "x its largest value since the lift")
++    o.add_argument("--keep-hidden-points", action="store_true",
++                   help="don't drop points whose pose-predicted position is off the visible object mask")
++    o.add_argument("--occlusion-margin", type=int, default=0,
++                   help="end the flow this many frames before the occlusion starts")
++    o.add_argument("--cut-at-onset", action="store_true",
++                   help="go back from where the stop is confirmed to where the drop started (stricter)")
++    o.add_argument("--no-stop-on-occlusion", action="store_true", help="keep the whole video")
++    o.add_argument("--occlusion-fraction", type=float, default=0.25,
++                   help="share of points behind the frame-0 scene (or out of view) that counts as occluded")
++    o.add_argument("--min-visible-fraction", type=float, default=0.4,
++                   help="also occluded when CoTracker sees fewer than this share of the tracks")
++    o.add_argument("--min-support-fraction", type=float, default=0.5,
++                   help="also occluded when fewer than this share of all tracks still agree with the object pose")
++    o.add_argument("--occlusion-persist", type=int, default=3, help="consecutive occluded frames needed")
++    o.add_argument("--occlusion-after-lift", type=float, default=0.03,
++                   help="only check once the object is this high (m) above its start, so the grasp does not count")
++    o.add_argument("--ignore-mask", default="robot_mask.png",
++                   help="pixels whose frame-0 depth is not static scene (the robot); skipped if the file is missing")
++    return p.parse_args()
++
++
++def main():
++    a = parse_args()
++    scene = Path(a.scene_dir).expanduser().resolve()
++    device = a.device
++    camera = CameraCalibration.load(str(scene / "camera_calibration_info.json"), device=device)
++    start_image = _load_rgb_image(str(scene / "camera_rgb.png"), device=device)
++    scene_data = _load_scene_data_config(scene / "scene_data.yaml")
++    object_name = a.object_name or scene_data.object_name
++    initial_depth = _load_tensor(str(scene / "initial_depth.pt"), device=device)
++    video_path = Path(a.video_path)
++    video_path = video_path if video_path.is_absolute() else scene / video_path
++    video_frames = PlaybackVideoSource(str(video_path), device=device).generate_video(
++        output_dir=str(scene), text_prompt=scene_data.instruction, start_image=start_image)
++
++    cfg = PnPFlowGeneratorConfig(ransac_reprojection_px=a.ransac_px, min_inlier_fraction=a.min_inlier_fraction,
++                                 particle_ratio=a.particle_ratio, use_visibility=not a.no_visibility,
++                                 cotracker_input_scale=a.cotracker_input_scale,
++                                 stop_on_occlusion=not a.no_stop_on_occlusion, occlusion_fraction=a.occlusion_fraction,
++                                 min_visible_fraction=a.min_visible_fraction,
++                                 min_support_fraction=a.min_support_fraction, occlusion_persist_frames=a.occlusion_persist,
++                                 occlusion_after_lift_m=a.occlusion_after_lift,
++                                 stop_when_placed=not a.no_stop_when_placed,
++                                 use_video_mask=not a.no_video_mask, drop_hidden_points=not a.keep_hidden_points, mask_area_drop_ratio=a.mask_area_drop_ratio, cut_at_onset=a.cut_at_onset, displaced_fraction_stop=a.displaced_fraction, occlusion_margin_frames=a.occlusion_margin, mask_drop_ratio=a.mask_drop_ratio, placed_still_px=a.placed_still_px)
++    ignore_mask = None
++    mpath = Path(a.ignore_mask) if Path(a.ignore_mask).is_absolute() else scene / a.ignore_mask
++    if not a.no_stop_on_occlusion:
++        if mpath.exists():
++            import imageio.v2 as imageio
++            ignore_mask = torch.from_numpy(imageio.imread(mpath) > 127)
++            if ignore_mask.ndim == 3:
++                ignore_mask = ignore_mask[..., 0]
++            print(f"occlusion check ignores {int(ignore_mask.sum())} robot pixels from {mpath.name}")
++        else:
++            print(f"note: {mpath.name} not found; the robot at frame 0 counts as scene for the occlusion check "
++                  f"(make it with dream2flow-libero/make_robot_mask.py)")
++    print(f"PnP flow | scene {scene.name} | object '{object_name}' | {len(video_frames)} frames | device {device}")
++    result = PnPVideoFlowGenerator(device=device, config=cfg).generate(
++        output_dir=str(scene), start_image=start_image, camera=camera, camera_name=a.camera_name,
++        instruction=scene_data.instruction, object_name=object_name, video_frames=video_frames,
++        initial_depth=initial_depth, ignore_mask=ignore_mask)
++    out = Path(a.output_path)
++    out = out if out.is_absolute() else scene / out
++    result.save(str(out))
++
++    s = json.loads((scene / "pnp_report.json").read_text())["summary"]
++    print(f"poses solved for {s['pose_ok_pct']:.0f}% of frames, filled {s['pose_filled_pct']:.0f}% "
++          f"(longest filled run {s['longest_filled_run']} frames) | {s['points']} points | "
++          f"median inliers {s['median_inlier_pct'] or 0:.0f}% | median reprojection {s['median_reprojection_px'] or 0:.2f} px")
++    st = s.get("ended_early")
++    if st and "ignored" not in st:
++        print(f"flow ENDED at video frame {st['frame']} of {st['of']}: {st['reason']}")
++        if st.get("kind") == "occlusion":
++            print(f"  occlusion starts at frame {st['onset_frame']} (confirmed at {st['detected_frame']}, "
++                  f"signal: {st['signal']}); flow kept frames 0..{st['frame'] - 1} "
++                  f"({st.get('margin_frames', 0)} frames before the occlusion)")
++    elif st:
++        print(f"occlusion check: occluded from frame {st['frame']} ({st['reason']}) - ignored, flow kept whole")
++    else:
++        print("object never put down or hidden: whole video used")
++    print(f"saved {out}\nsaved {scene / 'pnp_report.json'}")
++
++
++if __name__ == "__main__":
++    main()

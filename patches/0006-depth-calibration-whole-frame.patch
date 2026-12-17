@@ -1,0 +1,113 @@
+diff --git a/dream2flow/flow/generators/video_flow_generator.py b/dream2flow/flow/generators/video_flow_generator.py
+index dcf1e61..1f5d548 100644
+--- a/dream2flow/flow/generators/video_flow_generator.py
++++ b/dream2flow/flow/generators/video_flow_generator.py
+@@ -20,6 +20,15 @@ class VideoFlowGeneratorConfig:
+     particle_ratio: float = 0.01
+     max_num_particles: int = 1024
+     mask_erosion_kernel_size: int = 11
++    # Depth calibration against the true frame-0 depth (applied to all frames):
++    #   calibration_region "frame"  = every pixel with valid true and estimated depth (robot pixels left out
++    #                                  when robot_mask.png is in the scene), "object" = the tracked object's
++    #                                  mask only (upstream behaviour)
++    #   calibration_fit    "affine" = true ~ scale * estimated + shift, "scale" = true ~ scale * estimated
++    # "object" + "scale" (with DepthExtractorConfig.use_affine_calibration=False) is upstream Dream2Flow.
++    # Env overrides: D2F_CALIB_REGION=frame|object, D2F_CALIB_FIT=affine|scale
++    calibration_region: str = "frame"
++    calibration_fit: str = "affine"
+     tracker: OfflineParticleTrackerConfig = field(default_factory=OfflineParticleTrackerConfig)
+     region_selector: GroundedRegionSelectorConfig = field(default_factory=GroundedRegionSelectorConfig)
+ 
+@@ -120,15 +129,60 @@ class VideoFlowGenerator(ObjectFlowGenerator):
+         object_mask: torch.Tensor,
+         depth_valid_mask: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+-        calibration_mask = object_mask
++        import os
++
++        region = os.environ.get("D2F_CALIB_REGION", self.config.calibration_region)
++        fit = os.environ.get("D2F_CALIB_FIT", self.config.calibration_fit)
++        if region == "object" and fit == "scale":
++            # upstream path (DepthExtractor.calibrate_depth, object mask, scale or its own affine flag)
++            calibration_mask = object_mask
++            if depth_valid_mask is not None:
++                calibration_mask = calibration_mask & depth_valid_mask
++            self._calib_info = {"region": "object", "fit": "upstream (use_affine_calibration=%s)"
++                                % getattr(self._depth_extractor.config, "use_affine_calibration", None)}
++            return self._depth_extractor.calibrate_depth(
++                extracted_depth=depth_frames,
++                ground_truth_depth=initial_depth_arr_torch,
++                calibration_mask=calibration_mask,
++            )
++
++        d = depth_frames.squeeze(1) if depth_frames.ndim == 4 else depth_frames
++        gt = initial_depth_arr_torch.to(d.device).float()
++        raw0 = d[0].float()
++        m = (raw0 > 0) & (gt > 0) & torch.isfinite(raw0) & torch.isfinite(gt)
+         if depth_valid_mask is not None:
+-            calibration_mask = calibration_mask & depth_valid_mask
++            m = m & depth_valid_mask.to(m.device)
++        if region == "object":
++            m = m & object_mask.to(m.device)
++        else:
++            rm = getattr(self, "_robot_mask", None)
++            if rm is not None and rm.shape == m.shape:
++                m = m & ~rm.to(m.device)
++        x, y = raw0[m], gt[m]
++        if x.numel() < 50:
++            raise RuntimeError(f"depth calibration: only {x.numel()} usable pixels")
+ 
+-        return self._depth_extractor.calibrate_depth(
+-            extracted_depth=depth_frames,
+-            ground_truth_depth=initial_depth_arr_torch,
+-            calibration_mask=calibration_mask,
+-        )
++        def solve(x, y):
++            if fit == "affine":
++                A = torch.stack([x, torch.ones_like(x)], dim=1)
++                sol = torch.linalg.lstsq(A, y.unsqueeze(1)).solution.squeeze(1)
++                return float(sol[0]), float(sol[1])
++            return float((x * y).sum() / (x * x).sum()), 0.0
++
++        scale, shift = solve(x, y)
++        # one robust pass: refit without the 10% worst pixels (edges, mixed foreground/background)
++        r = (scale * x + shift - y).abs()
++        keep = r <= torch.quantile(r, 0.9)
++        scale, shift = solve(x[keep], y[keep])
++        res = (scale * x[keep] + shift - y[keep]).abs()
++        om = object_mask.to(m.device) & (raw0 > 0) & (gt > 0)
++        obj_err = float(((scale * raw0[om] + shift) - gt[om]).abs().median()) if om.any() else float("nan")
++        self._calib_info = {"region": region, "fit": fit, "scale": scale, "shift": shift,
++                            "pixels": int(keep.sum()), "median_abs_err_cm_fit_pixels": float(res.median()) * 100,
++                            "median_abs_err_cm_object": obj_err * 100}
++        print(f"[calib] region={region} fit={fit} scale={scale:.4f} shift={shift:.4f} m  pixels={int(keep.sum())}  "
++              f"median err: fit pixels {float(res.median()) * 100:.1f} cm, object {obj_err * 100:.1f} cm")
++        return scale * d + shift
+ 
+     def generate(
+         self,
+@@ -182,6 +236,12 @@ class VideoFlowGenerator(ObjectFlowGenerator):
+         )
+         self._particle_tracker.initialize_tracking(tracker_query_points)
+ 
++        self._robot_mask = None
++        _rm_path = output_dir_path / "robot_mask.png"
++        if _rm_path.exists():
++            _rm = cv2.imread(str(_rm_path), cv2.IMREAD_GRAYSCALE)
++            if _rm is not None:
++                self._robot_mask = torch.from_numpy(_rm > 127)
+         calibrated_depth_frames = self._get_calibrated_depth_frames(
+             depth_frames=depth_frames,
+             initial_depth_arr_torch=initial_depth,
+@@ -197,8 +257,9 @@ class VideoFlowGenerator(ObjectFlowGenerator):
+             raw0, cal0 = depth_frames[0][m], calibrated_depth_frames[0][m]
+             A = torch.stack([raw0, torch.ones_like(raw0)], dim=1)
+             scale, shift = torch.linalg.lstsq(A, cal0.unsqueeze(1)).solution.squeeze(1).tolist()
+-            (output_dir_path / "depth_calibration.json").write_text(json.dumps(
+-                {"scale": scale, "shift": shift, "calibration_pixels": int(m.sum())}, indent=2))
++            info = dict(getattr(self, "_calib_info", {}))
++            info.update({"scale": scale, "shift": shift, "object_pixels": int(m.sum())})
++            (output_dir_path / "depth_calibration.json").write_text(json.dumps(info, indent=2))
+ 
+         restructured_video_frames = video_frames.float().permute(0, 3, 1, 2)
+         tracking_result = self._particle_tracker.track_particles(

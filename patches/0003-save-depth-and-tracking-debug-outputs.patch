@@ -1,0 +1,63 @@
+diff --git a/dream2flow/flow/generators/video_flow_generator.py b/dream2flow/flow/generators/video_flow_generator.py
+index c2d8429..dcf1e61 100644
+--- a/dream2flow/flow/generators/video_flow_generator.py
++++ b/dream2flow/flow/generators/video_flow_generator.py
+@@ -154,9 +154,8 @@ class VideoFlowGenerator(ObjectFlowGenerator):
+         depth_frames = self._depth_extractor.extract_depth_from_file(output_dir, video_path)
+         depth_frames = depth_frames.to(dtype=torch.float32, device=self.device)
+         if self.config.save_intermediate_results:
+-            depth_save_path = output_dir_path / "depth_frames.pt"
+-            if not depth_save_path.exists():
+-                torch.save(depth_frames.detach().cpu(), depth_save_path)
++            # always overwrite: a depth_frames.pt left from an earlier video would be stale
++            torch.save(depth_frames.detach().cpu(), output_dir_path / "depth_frames.pt")
+ 
+         video_frames = video_frames.to(self.device)
+         intrinsics, extrinsics = camera.get_camera_calibration(camera_name)
+@@ -190,6 +189,17 @@ class VideoFlowGenerator(ObjectFlowGenerator):
+             depth_valid_mask=depth_valid_mask,
+         )
+ 
++        if self.config.save_intermediate_results:
++            # depth calibration actually applied: calibrated = scale * raw + shift (fit on frame 0)
++            import json
++
++            m = tracked_region_mask & (depth_frames[0] > 0)
++            raw0, cal0 = depth_frames[0][m], calibrated_depth_frames[0][m]
++            A = torch.stack([raw0, torch.ones_like(raw0)], dim=1)
++            scale, shift = torch.linalg.lstsq(A, cal0.unsqueeze(1)).solution.squeeze(1).tolist()
++            (output_dir_path / "depth_calibration.json").write_text(json.dumps(
++                {"scale": scale, "shift": shift, "calibration_pixels": int(m.sum())}, indent=2))
++
+         restructured_video_frames = video_frames.float().permute(0, 3, 1, 2)
+         tracking_result = self._particle_tracker.track_particles(
+             output_dir=output_dir,
+@@ -203,9 +213,12 @@ class VideoFlowGenerator(ObjectFlowGenerator):
+         if flow is None:
+             raise RuntimeError("Particle tracker did not return a 3D flow")
+ 
+-        tracks_path = output_dir_path / "tracks_2d.pt"
+-        if self.config.save_intermediate_results and not tracks_path.exists():
+-            torch.save(tracking_result.particle_pixel_trajectories.detach().cpu(), tracks_path)
++        if self.config.save_intermediate_results:
++            # always overwrite (see depth_frames.pt above)
++            torch.save(tracking_result.particle_pixel_trajectories.detach().cpu(), output_dir_path / "tracks_2d.pt")
++            visibility = getattr(self._particle_tracker, "last_visibility", None)
++            if visibility is not None:
++                torch.save(visibility, output_dir_path / "tracks_visibility.pt")
+ 
+         result = ObjectFlowResult(
+             flow=flow,
+diff --git a/dream2flow/flow/particle_trackers/offline_particle_tracker.py b/dream2flow/flow/particle_trackers/offline_particle_tracker.py
+index 1d54caf..0f6d07f 100644
+--- a/dream2flow/flow/particle_trackers/offline_particle_tracker.py
++++ b/dream2flow/flow/particle_trackers/offline_particle_tracker.py
+@@ -64,6 +64,8 @@ class OfflineParticleTracker(ParticleTracker):
+             queries=self._query_points,
+         )
+         non_batched_predicted_tracks = predicted_tracks.squeeze(0)
++        # kept for debugging (saved by VideoFlowGenerator as tracks_visibility.pt)
++        self.last_visibility = predicted_visibilities.squeeze(0).detach().cpu()
+ 
+         tracked_depth_values, valid_track_mask = self._get_tracked_depth_values(
+             depth_images=depth_images.unsqueeze(1),
